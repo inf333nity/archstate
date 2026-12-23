@@ -1,0 +1,144 @@
+# Configuration Reference
+
+`archstate` is driven by two TOML files in your state repository (default `~/.archstate`):
+
+- `manifest.toml` — hand-edited declarative whitelist of everything to back up and apply.
+- `shell.toml` — auto-generated on `archstate save` to record your active login shell without modifying your comments/formatting in `manifest.toml`.
+
+---
+
+## `manifest.toml`
+
+Every section is optional; omitted sections default to empty lists.
+
+### `[settings]`
+
+```toml
+[settings]
+aur_helper = "paru" # optional: "paru" or "yay"
+```
+
+- **`aur_helper`** (`Option<String>`, default: none):
+  - When set (e.g. `"paru"` or `"yay"`), `archstate apply` uses it to install packages from `packages/aur.txt`. If the helper is not installed yet, `archstate` automatically installs it from configured `pacman` repositories (e.g. on CachyOS) or builds it from `https://aur.archlinux.org/<helper>.git` via `makepkg -si --noconfirm`.
+  - When omitted or blank (`""`), AUR packages are skipped cleanly without error.
+
+### `[packages]`
+
+```toml
+[packages]
+ignore = [
+  "nvidia-*",
+  "*-debug",
+  "linux-lts",
+]
+```
+
+- **`ignore`** (`Vec<String>`): Package names or glob patterns (`globset` syntax) to exclude from both `archstate save` and `archstate apply`. Useful for machine-specific drivers, kernels, or debug packages.
+
+### `[home]`
+
+```toml
+[home]
+paths = [
+  ".config/hypr",
+  ".config/nvim",
+  ".config/systemd",
+  ".zshrc",
+]
+```
+
+- **`paths`** (`Vec<String>`): Relative paths under `$HOME`. Must not be absolute or contain `..`.
+- On `save`: existing repo copies for each listed path are cleared first so deleted files do not accumulate.
+- On `apply`: files, directories, symlinks, and Unix permissions are restored (including safely overwriting existing read-only `0444` files and `0555` directories).
+
+### `[secrets]`
+
+```toml
+[secrets]
+paths = [
+  ".ssh",
+  ".gnupg",
+]
+```
+
+- **`paths`** (`Vec<String>`): Relative paths under `$HOME` to encrypt with `age` (`scrypt` passphrase) into `secrets/<sanitized_name>.tar.gz.age`.
+- Unix sockets, FIFOs, and device nodes inside secret directories (e.g. `.gnupg/S.gpg-agent` or IPC sockets) are skipped with a warning during archiving.
+- When `.ssh` is decrypted on `apply`, permissions are automatically hardened to `0700` on `~/.ssh` and `0600` on private keys, leaving `*.pub`, `known_hosts`, `known_hosts.old`, `config`, `authorized_keys`, and `allowed_signers` untouched.
+
+### `[system]`
+
+```toml
+[system]
+paths = [
+  "/etc/sudoers.d/pwfeedback",
+  "/etc/sddm.conf.d",
+  "/etc/systemd/zram-generator.conf",
+  "/etc/dkms/framework.conf",
+  "/boot/loader/loader.conf",
+]
+```
+
+- **`paths`** (`Vec<String>`): Absolute paths on the system. Must start with `/` and must not contain `..`.
+- On `save`: root-only files (such as `/etc/sudoers.d/*`) are read via `sudo` and `chown`ed back to the current user inside the repository.
+- On `apply`:
+  - Files under `/etc/sudoers.d/*` are copied to a temporary file, set to `root:root` `0440`, validated via `sudo visudo -cf`, and atomically moved into place.
+  - Other system paths are installed via `sudo cp -a` and `chown -R root:root`.
+  - If `/etc/systemd/zram-generator.conf` is restored, `archstate` runs `sudo systemctl daemon-reload` and `sudo systemctl start systemd-zram-setup@zram0.service`.
+
+### `[kernel_params]`
+
+```toml
+[kernel_params]
+params = [
+  "quiet",
+  "splash",
+  "zswap.enabled=0",
+]
+```
+
+- **`params`** (`Vec<String>`): Kernel command-line parameters to ensure on every `systemd-boot` entry in `/boot/loader/entries/*.conf`.
+- Existing entries are backed up as `<entry>.conf.bak` before modification, and missing flags are appended idempotently to the `options` line while preserving `root=PARTUUID=...` and all existing options.
+
+### `[services]`
+
+```toml
+[services]
+enable = [
+  "sddm",
+  "NetworkManager",
+  "bluetooth",
+]
+user_enable = [
+  "pipewire-pulse.service",
+]
+```
+
+- **`enable`** (`Vec<String>`): System services passed to `sudo systemctl enable`.
+- **`user_enable`** (`Vec<String>`): Optional explicit `systemd --user` units (e.g. package-provided units in `/usr/lib/systemd/user/`).
+- In addition to `user_enable`, `archstate apply` automatically discovers units in `~/.config/systemd/user/` (`*.service`, `*.timer`, `*.socket`, `*.path`, plus instances inside `*.wants/` and `*.requires/`), skipping templates (`*@.*`) and `.service` units paired with a `.timer` of the same name. It runs `systemctl --user daemon-reload`, enables units that have an `[Install]` section, and starts them.
+
+### `[audit]`
+
+```toml
+[audit]
+ignore = [
+  "/etc/NetworkManager/system-connections/*",
+]
+```
+
+- **`ignore`** (`Vec<String>`): Glob patterns (`globset`) excluded from `archstate audit` reports in addition to built-in system noise filters and paths already covered by `[system].paths`.
+
+---
+
+## `shell.toml`
+
+Automatically generated by `archstate save`:
+
+```toml
+path = "/usr/bin/fish"
+package = "fish"
+```
+
+- Detected by walking `/proc/<pid>/exe` parent processes against `/etc/shells` (falling back to `$SHELL`).
+- The owning package is queried via `pacman -Qoq <path>` with a built-in fallback table (`nu` → `nushell`, `pwsh` → `powershell`, `sh` → `bash`).
+- On `archstate apply`, if the shell binary is missing (and `--skip-packages` is not set), `archstate` installs `package` and runs `sudo chsh -s <path> <user>` if the user's current login shell differs.
